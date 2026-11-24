@@ -1,0 +1,64 @@
+algoritmo "FechamentoDiario_DataNorte"
+
+var
+   idServidor, piorServidor: caractere
+   respServidor, respAmostra: caractere
+   tempo, soma, media, piorMedia: real
+   qtdAmostras, servidoresValidos: inteiro
+
+inicio
+   piorMedia         <- -1
+   piorServidor      <- ""
+   servidoresValidos <- 0
+
+   escreva("Ha servidor para registrar? (S/N): ")
+   leia(respServidor)
+
+   enquanto (maiusc(respServidor) = "S") faca
+      escreva("Identificador do servidor: ")
+      leia(idServidor)
+
+      soma        <- 0
+      qtdAmostras <- 0
+
+      escreva("Ha amostra para este servidor? (S/N): ")
+      leia(respAmostra)
+
+      enquanto (maiusc(respAmostra) = "S") faca
+         escreva("Tempo de resposta (ms): ")
+         leia(tempo)
+         soma        <- soma + tempo
+         qtdAmostras <- qtdAmostras + 1
+
+         escreva("Ha mais amostras? (S/N): ")
+         leia(respAmostra)
+      fimenquanto
+
+      se (qtdAmostras > 0) entao
+         media <- soma / qtdAmostras
+         escreval(idServidor, ": ", qtdAmostras, " amostras, ", media:0:2, " ms")
+
+         se (media > piorMedia) entao
+            piorMedia    <- media
+            piorServidor <- idServidor
+         fimse
+
+         servidoresValidos <- servidoresValidos + 1
+      senao
+         escreval("Servidor ", idServidor, " sem amostras: desconsiderado.")
+      fimse
+
+      escreva("Ha mais servidores? (S/N): ")
+      leia(respServidor)
+   fimenquanto
+
+   escreval("")
+   escreval("Fechamento do dia:")
+   se (servidoresValidos > 0) entao
+      escreval("Pior desempenho: servidor ", piorServidor)
+      escreval("Maior tempo medio de resposta: ", piorMedia:0:2, " ms")
+   senao
+      escreval("Nenhum servidor com amostras foi registrado hoje.")
+   fimse
+fimalgoritmo
+
