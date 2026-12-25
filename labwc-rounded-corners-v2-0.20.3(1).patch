@@ -1,0 +1,936 @@
+diff --git a/docs/labwc-config.5.scd b/docs/labwc-config.5.scd
+index f894330..cafa129 100644
+--- a/docs/labwc-config.5.scd
++++ b/docs/labwc-config.5.scd
+@@ -661,7 +661,11 @@ extending outward from the snapped edge.
+ 	Show the window title in the titlebar. Default is yes.
+ 
+ *<theme><cornerRadius>*
+-	The radius of server side decoration top corners. Default is 8.
++	The radius of server side decoration corners. Default is 8. Only
++	the corners of the titlebar are rounded, unless labwc was built with the
++	wlroots subproject and its rounded corners patch. In that case, the
++	bottom corners are rounded too, as well as all corners of windows which
++	have a border but no titlebar. Maximized and tiled windows are squared.
+ 
+ *<theme><keepBorder>* [yes|no]
+ 	Even when disabling server side decorations via ToggleDecorations,
+diff --git a/include/ssd-internal.h b/include/ssd-internal.h
+index 600b907..3cff0b8 100644
+--- a/include/ssd-internal.h
++++ b/include/ssd-internal.h
+@@ -115,6 +115,10 @@ struct ssd {
+ 		struct ssd_border_subtree {
+ 			struct wlr_scene_tree *tree;
+ 			struct wlr_scene_rect *top, *bottom, *left, *right;
++			/* NULL if rounded corners are not supported */
++			struct wlr_scene_buffer *bottom_left, *bottom_right;
++			/* Only used if there is no titlebar */
++			struct wlr_scene_buffer *top_left, *top_right;
+ 		} subtrees[2]; /* indexed by enum ssd_active_state */
+ 	} border;
+ 
+diff --git a/include/ssd.h b/include/ssd.h
+index 9c61747..91d5a07 100644
+--- a/include/ssd.h
++++ b/include/ssd.h
+@@ -46,6 +46,12 @@ void ssd_set_active(struct ssd *ssd, bool active);
+ void ssd_update_title(struct ssd *ssd);
+ void ssd_update_geometry(struct ssd *ssd);
+ void ssd_destroy(struct ssd *ssd);
++
++/*
++ * Round the corners of view->content_tree to match the borders. To be
++ * called whenever the content tree of a decorated view is re-created.
++ */
++void ssd_update_content_corners(struct ssd *ssd);
+ void ssd_set_titlebar(struct ssd *ssd, bool enabled);
+ 
+ void ssd_enable_keybind_inhibit_indicator(struct ssd *ssd, bool enable);
+diff --git a/include/theme.h b/include/theme.h
+index 2fb499a..9ea914d 100644
+--- a/include/theme.h
++++ b/include/theme.h
+@@ -126,6 +126,8 @@ struct theme {
+ 
+ 		struct lab_data_buffer *corner_top_left_normal;
+ 		struct lab_data_buffer *corner_top_right_normal;
++		struct lab_data_buffer *corner_bottom_left;
++		struct lab_data_buffer *corner_bottom_right;
+ 
+ 		struct lab_data_buffer *shadow_corner_top;
+ 		struct lab_data_buffer *shadow_corner_bottom;
+diff --git a/meson.build b/meson.build
+index c1f83a5..8f05dc7 100644
+--- a/meson.build
++++ b/meson.build
+@@ -3,7 +3,7 @@ project(
+   'c',
+   version: '0.20.3',
+   license: 'GPL-2.0-only',
+-  meson_version: '>=0.59.0',
++  meson_version: '>=0.63.0',
+   default_options: [
+     'c_std=c11',
+     'warning_level=2',
+@@ -52,11 +52,22 @@ add_project_arguments('-DLABWC_VERSION=@0@'.format(version), language: 'c')
+ 
+ wlroots = dependency(
+   'wlroots-0.20',
+-  default_options: ['default_library=static', 'examples=false'],
++  default_options: ['default_library=static', 'examples=false', 'werror=false'],
+   version: ['>=0.20.1', '<0.21.0'],
+ )
+ 
+ wlroots_has_xwayland = wlroots.get_variable('have_xwayland') == 'true'
++# Requires subprojects/packagefiles/wlroots-rounded-bottom-corners.patch
++have_rounded_bottom = wlroots.get_variable('have_rounded_corners', default_value: 'false') == 'true'
++if not have_rounded_bottom
++  if get_option('rounded-bottom-corners').enabled()
++    error('wlroots lacks rounded bottom corners, use --force-fallback-for=wlroots-0.20 (and delete subprojects/wlroots if outdated)')
++  elif not get_option('rounded-bottom-corners').disabled()
++    warning('wlroots lacks rounded bottom corners, use --force-fallback-for=wlroots-0.20 to get them')
++  endif
++elif get_option('rounded-bottom-corners').disabled()
++  have_rounded_bottom = false
++endif
+ have_libsfdo = not get_option('icon').disabled()
+ 
+ wayland_server = dependency('wayland-server', version: '>=1.22.90')
+@@ -116,6 +127,7 @@ else
+ endif
+ conf_data = configuration_data()
+ conf_data.set10('HAVE_XWAYLAND', have_xwayland)
++conf_data.set10('HAVE_ROUNDED_BOTTOM_CORNERS', have_rounded_bottom)
+ 
+ if get_option('svg').disabled()
+   have_rsvg = false
+diff --git a/meson_options.txt b/meson_options.txt
+index e059220..9df9a0c 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -8,3 +8,4 @@ option('systemd-session', type: 'feature', value: 'auto', description: 'Install
+ option('static_analyzer', type: 'feature', value: 'disabled', description: 'Run gcc static analyzer')
+ option('test', type: 'feature', value: 'disabled', description: 'Run tests')
+ option('sections', type: 'feature', value: 'disabled', description: 'Show unused functions')
++option('rounded-bottom-corners', type: 'feature', value: 'auto', description: 'Round the corners of windows not covered by the titlebar, requires a patched wlroots')
+diff --git a/src/ssd/ssd-border.c b/src/ssd/ssd-border.c
+index c2c99f8..f722874 100644
+--- a/src/ssd/ssd-border.c
++++ b/src/ssd/ssd-border.c
+@@ -2,14 +2,76 @@
+ 
+ #include <assert.h>
+ #include <wlr/types/wlr_scene.h>
++#include <wlr/util/edges.h>
++#include "buffer.h"
+ #include "common/macros.h"
+ #include "common/scene-helpers.h"
++#include "config.h"
+ #include "config/rcxml.h"
+ #include "ssd.h"
+ #include "ssd-internal.h"
+ #include "theme.h"
+ #include "view.h"
+ 
++/*
++ * Returns the edges (WLR_EDGE_TOP, WLR_EDGE_BOTTOM) at which the corners of the
++ * border and of the window content are to be rounded. The titlebar has its own
++ * rounded corners, so the top ones are only included if there is no titlebar.
++ */
++static uint32_t
++get_rounded_edges(struct ssd *ssd)
++{
++	struct view *view = ssd->view;
++	int height = view_effective_height(view, /* use_pending */ false);
++	int size = MAX(rc.corner_radius, rc.theme->border_width);
++	bool has_titlebar = ssd->titlebar.height > 0;
++
++	/* Maximized, tiled and very small windows are squared */
++	if (!HAVE_ROUNDED_BOTTOM_CORNERS
++			|| rc.corner_radius <= 0
++			|| view->maximized == VIEW_AXIS_BOTH
++			|| ssd->state.was_squared
++			|| view->current.width < 2 * size
++			|| height < (has_titlebar ? size : 2 * size)) {
++		return WLR_EDGE_NONE;
++	}
++
++	return has_titlebar ? WLR_EDGE_BOTTOM : WLR_EDGE_TOP | WLR_EDGE_BOTTOM;
++}
++
++static void
++set_content_corners(struct ssd *ssd, uint32_t edges)
++{
++#if HAVE_ROUNDED_BOTTOM_CORNERS
++	struct view *view = ssd->view;
++	if (!view->content_tree) {
++		return;
++	}
++	struct wlr_box box = {
++		.width = view->current.width,
++		.height = view->current.height,
++	};
++	/* The configured radius is the one of the outer edge of the border */
++	int radius = MAX(rc.corner_radius - rc.theme->border_width, 0);
++	wlr_scene_tree_set_rounded_corners(view->content_tree, &box, radius, edges);
++#endif
++}
++
++void
++ssd_update_content_corners(struct ssd *ssd)
++{
++	if (ssd) {
++		set_content_corners(ssd, get_rounded_edges(ssd));
++	}
++}
++
++static void
++set_corner(struct wlr_scene_buffer *corner, bool enabled, int x, int y)
++{
++	wlr_scene_node_set_enabled(&corner->node, enabled);
++	wlr_scene_node_set_position(&corner->node, x, y);
++}
++
+ void
+ ssd_border_create(struct ssd *ssd)
+ {
+@@ -53,6 +115,27 @@ ssd_border_create(struct ssd *ssd)
+ 		wlr_scene_node_set_position(&subtree->top->node,
+ 			theme->border_width + corner_width,
+ 			-(ssd->titlebar.height + theme->border_width));
++
++		/* Positioned and enabled by ssd_border_update() */
++		if (theme->window[active].corner_bottom_left) {
++			subtree->bottom_left = lab_wlr_scene_buffer_create(parent,
++				&theme->window[active].corner_bottom_left->base);
++			subtree->bottom_right = lab_wlr_scene_buffer_create(parent,
++				&theme->window[active].corner_bottom_right->base);
++			/* The top corners are the bottom ones, mirrored vertically */
++			subtree->top_left = lab_wlr_scene_buffer_create(parent,
++				&theme->window[active].corner_bottom_left->base);
++			subtree->top_right = lab_wlr_scene_buffer_create(parent,
++				&theme->window[active].corner_bottom_right->base);
++			wlr_scene_buffer_set_transform(subtree->top_left,
++				WL_OUTPUT_TRANSFORM_FLIPPED_180);
++			wlr_scene_buffer_set_transform(subtree->top_right,
++				WL_OUTPUT_TRANSFORM_FLIPPED_180);
++			set_corner(subtree->bottom_left, false, 0, 0);
++			set_corner(subtree->bottom_right, false, 0, 0);
++			set_corner(subtree->top_left, false, 0, 0);
++			set_corner(subtree->top_right, false, 0, 0);
++		}
+ 	}
+ 
+ 	if (view->maximized == VIEW_AXIS_BOTH) {
+@@ -74,6 +157,8 @@ ssd_border_update(struct ssd *ssd)
+ 	assert(ssd);
+ 	assert(ssd->border.tree);
+ 
++	ssd_update_content_corners(ssd);
++
+ 	struct view *view = ssd->view;
+ 	if (view->maximized == VIEW_AXIS_BOTH
+ 			&& ssd->border.tree->node.enabled) {
+@@ -114,8 +199,22 @@ ssd_border_update(struct ssd *ssd)
+ 	 * Tiled or non-tiled with zero title height (full boarder, no title):
+ 	 *   _______________
+ 	 *  |_______________|
++	 *
++	 * If supported, all non-tiled windows have rounded bottom corners, and
++	 * those without title have rounded top corners as well.
+ 	 */
+ 
++	uint32_t rounded_edges = get_rounded_edges(ssd);
++	bool rounded_top = rounded_edges & WLR_EDGE_TOP;
++	bool rounded_bottom = rounded_edges & WLR_EDGE_BOTTOM;
++	/* Size of the corner buffers, which include the border */
++	int corner_size = MAX(rc.corner_radius, theme->border_width);
++	int top_size = rounded_top ? corner_size : 0;
++	int bottom_size = rounded_bottom ? corner_size : 0;
++	/* Parts of the side borders covered by the corner buffers */
++	int top_cut = rounded_top ? corner_size - theme->border_width : 0;
++	int bottom_cut = rounded_bottom ? corner_size - theme->border_width : 0;
++
+ 	int side_height = ssd->state.was_squared
+ 		? height + ssd->titlebar.height
+ 		: height;
+@@ -123,10 +222,10 @@ ssd_border_update(struct ssd *ssd)
+ 		? -ssd->titlebar.height
+ 		: 0;
+ 	int top_width = ssd->titlebar.height <= 0 || ssd->state.was_squared
+-		? full_width
++		? full_width - 2 * top_size
+ 		: MAX(width - 2 * corner_width, 0);
+ 	int top_x = ssd->titlebar.height <= 0 || ssd->state.was_squared
+-		? 0
++		? top_size
+ 		: theme->border_width + corner_width;
+ 
+ 	enum ssd_active_state active;
+@@ -134,19 +233,29 @@ ssd_border_update(struct ssd *ssd)
+ 		struct ssd_border_subtree *subtree = &ssd->border.subtrees[active];
+ 
+ 		wlr_scene_rect_set_size(subtree->left,
+-			theme->border_width, side_height);
++			theme->border_width, side_height - top_cut - bottom_cut);
+ 		wlr_scene_node_set_position(&subtree->left->node,
+-			0, side_y);
++			0, side_y + top_cut);
+ 
+ 		wlr_scene_rect_set_size(subtree->right,
+-			theme->border_width, side_height);
++			theme->border_width, side_height - top_cut - bottom_cut);
+ 		wlr_scene_node_set_position(&subtree->right->node,
+-			theme->border_width + width, side_y);
++			theme->border_width + width, side_y + top_cut);
+ 
+ 		wlr_scene_rect_set_size(subtree->bottom,
+-			full_width, theme->border_width);
++			full_width - 2 * bottom_size, theme->border_width);
+ 		wlr_scene_node_set_position(&subtree->bottom->node,
+-			0, height);
++			bottom_size, height);
++
++		if (subtree->bottom_left) {
++			int right_x = full_width - corner_size;
++			int bottom_y = height - bottom_cut;
++			int top_y = -theme->border_width;
++			set_corner(subtree->bottom_left, rounded_bottom, 0, bottom_y);
++			set_corner(subtree->bottom_right, rounded_bottom, right_x, bottom_y);
++			set_corner(subtree->top_left, rounded_top, 0, top_y);
++			set_corner(subtree->top_right, rounded_top, right_x, top_y);
++		}
+ 
+ 		wlr_scene_rect_set_size(subtree->top,
+ 			top_width, theme->border_width);
+@@ -161,6 +270,7 @@ ssd_border_destroy(struct ssd *ssd)
+ 	assert(ssd);
+ 	assert(ssd->border.tree);
+ 
++	set_content_corners(ssd, WLR_EDGE_NONE);
+ 	wlr_scene_node_destroy(&ssd->border.tree->node);
+ 	ssd->border = (struct ssd_border_scene){0};
+ }
+diff --git a/src/theme.c b/src/theme.c
+index 71e577c..9914d09 100644
+--- a/src/theme.c
++++ b/src/theme.c
+@@ -1412,6 +1412,57 @@ create_backgrounds(struct theme *theme)
+ 	}
+ }
+ 
++/*
++ * Draw the border of the bottom-left or bottom-right corner of a window. The
++ * buffer is a square. This is the bottom-left one:
++ *
++ *    OO      |
++ *    OO      |
++ *    `OO     |
++ *     `OOo.  |
++ *       `"OOOO
++ *         `"OO
++ *
++ * The buffer is displayed below the window content, which has rounded corners
++ * as well. Both are anti-aliased, so draw one more pixel than needed on the
++ * inside to avoid the background shining through the gap.
++ */
++static struct lab_data_buffer *
++create_bottom_corner(struct theme *theme, const float *color, bool is_left)
++{
++	double r = rc.corner_radius;
++	double size = MAX(rc.corner_radius, theme->border_width);
++	double inner_size = size - theme->border_width;
++
++	struct lab_data_buffer *buffer = buffer_create_cairo(size, size, 1);
++	cairo_t *cairo = cairo_create(buffer->surface);
++	if (!is_left) {
++		cairo_translate(cairo, size, 0);
++		cairo_scale(cairo, -1, 1);
++	}
++
++	set_cairo_color(cairo, color);
++	cairo_move_to(cairo, size, 0);
++	cairo_line_to(cairo, size, size);
++	cairo_arc(cairo, r, size - r, r, 90 * deg, 180 * deg);
++	cairo_line_to(cairo, 0, 0);
++	cairo_close_path(cairo);
++	cairo_fill(cairo);
++
++	if (inner_size > 1) {
++		cairo_set_operator(cairo, CAIRO_OPERATOR_CLEAR);
++		cairo_move_to(cairo, size, 0);
++		cairo_arc(cairo, size, 0, inner_size - 1, 90 * deg, 180 * deg);
++		cairo_close_path(cairo);
++		cairo_fill(cairo);
++	}
++
++	cairo_surface_flush(buffer->surface);
++	cairo_destroy(cairo);
++
++	return buffer;
++}
++
+ static void
+ create_corners(struct theme *theme)
+ {
+@@ -1437,6 +1488,15 @@ create_corners(struct theme *theme)
+ 		theme->window[active].corner_top_left_normal = rounded_rect(&ctx);
+ 		ctx.corner = ROUNDED_CORNER_TOP_RIGHT;
+ 		theme->window[active].corner_top_right_normal = rounded_rect(&ctx);
++
++		if (HAVE_ROUNDED_BOTTOM_CORNERS && rc.corner_radius > 0
++				&& theme->border_width > 0) {
++			float *color = theme->window[active].border_color;
++			theme->window[active].corner_bottom_left =
++				create_bottom_corner(theme, color, /*is_left*/ true);
++			theme->window[active].corner_bottom_right =
++				create_bottom_corner(theme, color, /*is_left*/ false);
++		}
+ 	}
+ }
+ 
+@@ -1590,7 +1650,8 @@ create_shadow(struct theme *theme, enum ssd_active_state active)
+ 		visible_size, total_size,
+ 		theme->titlebar_height, theme->window[active].shadow_color);
+ 	shadow_corner_gradient(theme->window[active].shadow_corner_bottom,
+-		visible_size, total_size, 0,
++		visible_size, total_size,
++		HAVE_ROUNDED_BOTTOM_CORNERS ? rc.corner_radius : 0,
+ 		theme->window[active].shadow_color);
+ }
+ 
+@@ -1874,6 +1935,8 @@ theme_finish(struct theme *theme)
+ 		zdrop(&theme->window[active].titlebar_fill);
+ 		zdrop(&theme->window[active].corner_top_left_normal);
+ 		zdrop(&theme->window[active].corner_top_right_normal);
++		zdrop(&theme->window[active].corner_bottom_left);
++		zdrop(&theme->window[active].corner_bottom_right);
+ 		zdrop(&theme->window[active].shadow_corner_top);
+ 		zdrop(&theme->window[active].shadow_corner_bottom);
+ 		zdrop(&theme->window[active].shadow_edge);
+diff --git a/src/xwayland.c b/src/xwayland.c
+index 5dd1a47..1c32f36 100644
+--- a/src/xwayland.c
++++ b/src/xwayland.c
+@@ -20,6 +20,7 @@
+ #include "labwc.h"
+ #include "node.h"
+ #include "output.h"
++#include "ssd.h"
+ #include "view.h"
+ #include "view-impl-common.h"
+ #include "window-rules.h"
+@@ -828,6 +829,8 @@ handle_map(struct wl_listener *listener, void *data)
+ 	}
+ 
+ 	view_impl_map(view);
++	/* The content tree might be newer than the decorations */
++	ssd_update_content_corners(view->ssd);
+ 	view->been_mapped = true;
+ }
+ 
+diff --git a/subprojects/.gitignore b/subprojects/.gitignore
+index 15acca9..13f18c7 100644
+--- a/subprojects/.gitignore
++++ b/subprojects/.gitignore
+@@ -1,2 +1,3 @@
+ /*
+ !/*.wrap
++!/packagefiles
+diff --git a/subprojects/packagefiles/wlroots-rounded-bottom-corners.patch b/subprojects/packagefiles/wlroots-rounded-bottom-corners.patch
+new file mode 100644
+index 0000000..859783f
+--- /dev/null
++++ b/subprojects/packagefiles/wlroots-rounded-bottom-corners.patch
+@@ -0,0 +1,475 @@
++diff --git a/include/wlr/types/wlr_scene.h b/include/wlr/types/wlr_scene.h
++index 6c627b1..f030f91 100644
++--- a/include/wlr/types/wlr_scene.h
+++++ b/include/wlr/types/wlr_scene.h
++@@ -92,6 +92,12 @@ struct wlr_scene_tree {
++ 	struct wlr_scene_node node;
++ 
++ 	struct wl_list children; // wlr_scene_node.link
+++
+++	struct {
+++		struct wlr_box box; // relative to the tree
+++		int radius; // zero if disabled
+++		uint32_t edges; // bitmask of enum wlr_edges
+++	} rounded_corners;
++ };
++ 
++ /** The root scene-graph node. */
++@@ -388,6 +394,20 @@ void wlr_scene_set_color_manager_v1(struct wlr_scene *scene, struct wlr_color_ma
++  */
++ struct wlr_scene_tree *wlr_scene_tree_create(struct wlr_scene_tree *parent);
++ 
+++/**
+++ * Round the corners of everything displayed by a tree.
+++ *
+++ * Whatever the descendants of the tree draw inside of the corners of the box,
+++ * but outside of the given radius, is not displayed. Content outside of the box
+++ * is unaffected. The box is relative to the tree, and the radius is in layout
+++ * pixels. WLR_EDGE_TOP and WLR_EDGE_BOTTOM in edges select the two corners at
+++ * the top and at the bottom. No edges, a radius of zero, or a box which is too
+++ * small to fit the corners, disable the rounding. If trees are nested, only the
+++ * innermost one with rounded corners is considered. Input is unaffected.
+++ */
+++void wlr_scene_tree_set_rounded_corners(struct wlr_scene_tree *tree,
+++	const struct wlr_box *box, int radius, uint32_t edges);
+++
++ /**
++  * Add a node displaying a single surface to the scene-graph.
++  *
++diff --git a/meson.build b/meson.build
++index 41ce1ea..ae6b67c 100644
++--- a/meson.build
+++++ b/meson.build
++@@ -67,6 +67,7 @@ else
++ endif
++ 
++ features = {
+++	'rounded-corners': true,
++ 	'drm-backend': false,
++ 	'x11-backend': false,
++ 	'libinput-backend': false,
++diff --git a/types/scene/wlr_scene.c b/types/scene/wlr_scene.c
++index 7bc8b76..35fc9bc 100644
++--- a/types/scene/wlr_scene.c
+++++ b/types/scene/wlr_scene.c
++@@ -12,6 +12,7 @@
++ #include <wlr/types/wlr_linux_dmabuf_v1.h>
++ #include <wlr/types/wlr_presentation_time.h>
++ #include <wlr/types/wlr_scene.h>
+++#include <wlr/util/edges.h>
++ #include <wlr/util/log.h>
++ #include <wlr/util/region.h>
++ #include <wlr/util/transform.h>
++@@ -214,6 +215,82 @@ struct wlr_scene_tree *wlr_scene_tree_create(struct wlr_scene_tree *parent) {
++ 	return tree;
++ }
++ 
+++struct rounded_corners {
+++	struct wlr_box box;
+++	int radius;
+++	uint32_t edges; // bitmask of enum wlr_edges
+++};
+++
+++/**
+++ * Get the rounded corners which apply to a node. The box is returned in the
+++ * coordinate space in which the node is located at (x, y). Returns false if the
+++ * node is not affected.
+++ */
+++static bool scene_node_get_rounded_corners(struct wlr_scene_node *node, int x, int y,
+++		struct rounded_corners *corners) {
+++	int width, height;
+++	scene_node_get_size(node, &width, &height);
+++	struct wlr_box node_box = { .x = x, .y = y, .width = width, .height = height };
+++
+++	while (node->parent != NULL) {
+++		x -= node->x;
+++		y -= node->y;
+++
+++		struct wlr_scene_tree *tree = node->parent;
+++		int radius = tree->rounded_corners.radius;
+++		if (radius > 0) {
+++			struct wlr_box box = tree->rounded_corners.box;
+++			box.x += x;
+++			box.y += y;
+++			*corners = (struct rounded_corners){
+++				.box = box,
+++				.radius = radius,
+++				.edges = tree->rounded_corners.edges,
+++			};
+++
+++			struct wlr_box strip = { .x = box.x, .y = box.y, .width = box.width, .height = radius };
+++			struct wlr_box intersection;
+++			if ((corners->edges & WLR_EDGE_TOP) &&
+++					wlr_box_intersection(&intersection, &strip, &node_box)) {
+++				return true;
+++			}
+++			strip.y = box.y + box.height - radius;
+++			return (corners->edges & WLR_EDGE_BOTTOM) &&
+++				wlr_box_intersection(&intersection, &strip, &node_box);
+++		}
+++
+++		node = &tree->node;
+++	}
+++
+++	return false;
+++}
+++
+++static void subtract_rounded_corners(pixman_region32_t *region,
+++		const struct rounded_corners *corners) {
+++	// Leave some room for the rounding of fractional scales
+++	int size = corners->radius + 1;
+++	const struct wlr_box *box = &corners->box;
+++	int x1 = box->x, x2 = box->x + box->width;
+++	int y1 = box->y, y2 = box->y + box->height;
+++
+++	pixman_box32_t rects[4];
+++	size_t len = 0;
+++	if (corners->edges & WLR_EDGE_TOP) {
+++		rects[len++] = (pixman_box32_t){ x1 - 1, y1 - 1, x1 + size, y1 + size };
+++		rects[len++] = (pixman_box32_t){ x2 - size, y1 - 1, x2 + 1, y1 + size };
+++	}
+++	if (corners->edges & WLR_EDGE_BOTTOM) {
+++		rects[len++] = (pixman_box32_t){ x1 - 1, y2 - size, x1 + size, y2 + 1 };
+++		rects[len++] = (pixman_box32_t){ x2 - size, y2 - size, x2 + 1, y2 + 1 };
+++	}
+++	for (size_t i = 0; i < len; i++) {
+++		pixman_region32_t corner;
+++		pixman_region32_init_with_extents(&corner, &rects[i]);
+++		pixman_region32_subtract(region, region, &corner);
+++		pixman_region32_fini(&corner);
+++	}
+++}
+++
++ typedef bool (*scene_node_box_iterator_func_t)(struct wlr_scene_node *node,
++ 	int sx, int sy, void *data);
++ 
++@@ -281,12 +358,18 @@ static void scene_node_opaque_region(struct wlr_scene_node *node, int x, int y,
++ 			pixman_region32_copy(opaque, &scene_buffer->opaque_region);
++ 			pixman_region32_intersect_rect(opaque, opaque, 0, 0, width, height);
++ 			pixman_region32_translate(opaque, x, y);
++-			return;
+++			goto out;
++ 		}
++ 	}
++ 
++ 	pixman_region32_fini(opaque);
++ 	pixman_region32_init_rect(opaque, x, y, width, height);
+++
+++out:;
+++	struct rounded_corners corners;
+++	if (scene_node_get_rounded_corners(node, x, y, &corners)) {
+++		subtract_rounded_corners(opaque, &corners);
+++	}
++ }
++ 
++ struct scene_update_data {
++@@ -758,6 +841,32 @@ static void scene_node_update(struct wlr_scene_node *node,
++ 	pixman_region32_fini(damage);
++ }
++ 
+++void wlr_scene_tree_set_rounded_corners(struct wlr_scene_tree *tree,
+++		const struct wlr_box *box, int radius, uint32_t edges) {
+++	edges &= WLR_EDGE_TOP | WLR_EDGE_BOTTOM;
+++	int min_height = edges == (WLR_EDGE_TOP | WLR_EDGE_BOTTOM) ? 2 * radius : radius;
+++
+++	struct wlr_box new_box = {0};
+++	if (radius > 0 && edges != 0 && box != NULL &&
+++			box->width >= 2 * radius && box->height >= min_height) {
+++		new_box = *box;
+++	} else {
+++		radius = 0;
+++		edges = 0;
+++	}
+++
+++	if (tree->rounded_corners.radius == radius &&
+++			tree->rounded_corners.edges == edges &&
+++			wlr_box_equal(&tree->rounded_corners.box, &new_box)) {
+++		return;
+++	}
+++
+++	tree->rounded_corners.box = new_box;
+++	tree->rounded_corners.radius = radius;
+++	tree->rounded_corners.edges = edges;
+++	scene_node_update(&tree->node, NULL);
+++}
+++
++ struct wlr_scene_rect *wlr_scene_rect_create(struct wlr_scene_tree *parent,
++ 		int width, int height, const float color[static 4]) {
++ 	assert(parent);
++@@ -1448,6 +1557,167 @@ static float get_luminance_multiplier(const struct wlr_color_luminances *src_lum
++ 	return (dst_lum->reference / src_lum->reference) * (src_lum->max / dst_lum->max);
++ }
++ 
+++// Number of distinct opacities used to anti-alias rounded corners
+++#define CORNER_LEVELS 16
+++
+++struct corner_regions {
+++	// Pixels which are at least partially hidden
+++	pixman_region32_t hidden;
+++	// Pixels with a coverage of (i + 1) / CORNER_LEVELS
+++	pixman_region32_t levels[CORNER_LEVELS - 1];
+++};
+++
+++static void corner_regions_finish(struct corner_regions *corners) {
+++	pixman_region32_fini(&corners->hidden);
+++	for (size_t i = 0; i < CORNER_LEVELS - 1; i++) {
+++		pixman_region32_fini(&corners->levels[i]);
+++	}
+++}
+++
+++static void corner_regions_add(struct corner_regions *corners,
+++		pixman_region32_t *level, int x, int y, int width) {
+++	pixman_region32_union_rect(&corners->hidden, &corners->hidden, x, y, width, 1);
+++	if (level != NULL) {
+++		pixman_region32_union_rect(level, level, x, y, width, 1);
+++	}
+++}
+++
+++/**
+++ * Sort the pixels of the corners by coverage. The box is relative to the
+++ * output, in layout coordinates. The regions are in buffer coordinates.
+++ */
+++static void corner_regions_init(struct corner_regions *corners,
+++		const struct rounded_corners *rounded, const struct render_data *data) {
+++	pixman_region32_init(&corners->hidden);
+++	for (size_t i = 0; i < CORNER_LEVELS - 1; i++) {
+++		pixman_region32_init(&corners->levels[i]);
+++	}
+++
+++	struct wlr_box box = rounded->box;
+++	scale_box(&box, data->scale);
+++	float radius = rounded->radius * data->scale;
+++
+++	int size = ceilf(radius);
+++	int left = box.x, right = box.x + box.width;
+++	int top = box.y, bottom = box.y + box.height;
+++
+++	// (col, row) is the distance to the corner, in pixels
+++	for (int row = 0; row < size; row++) {
+++		int start = 0, start_level = 0;
+++		for (int col = 0; col <= size; col++) {
+++			int level = CORNER_LEVELS;
+++			if (col < size) {
+++				float dx = fmaxf(radius - (col + 0.5f), 0);
+++				float dy = fmaxf(radius - (row + 0.5f), 0);
+++				float coverage = radius - sqrtf(dx * dx + dy * dy) + 0.5f;
+++				coverage = fminf(fmaxf(coverage, 0), 1);
+++				level = roundf(coverage * CORNER_LEVELS);
+++			}
+++
+++			if (col == 0) {
+++				start_level = level;
+++			}
+++			if (level == start_level) {
+++				continue;
+++			}
+++
+++			pixman_region32_t *level_region =
+++				start_level > 0 ? &corners->levels[start_level - 1] : NULL;
+++			int len = col - start;
+++			if (rounded->edges & WLR_EDGE_TOP) {
+++				corner_regions_add(corners, level_region, left + start, top + row, len);
+++				corner_regions_add(corners, level_region, right - col, top + row, len);
+++			}
+++			if (rounded->edges & WLR_EDGE_BOTTOM) {
+++				int y = bottom - row - 1;
+++				corner_regions_add(corners, level_region, left + start, y, len);
+++				corner_regions_add(corners, level_region, right - col, y, len);
+++			}
+++
+++			if (level == CORNER_LEVELS) {
+++				break;
+++			}
+++			start = col;
+++			start_level = level;
+++		}
+++	}
+++
+++	enum wl_output_transform transform = wlr_output_transform_invert(data->transform);
+++	wlr_region_transform(&corners->hidden, &corners->hidden, transform,
+++		data->trans_width, data->trans_height);
+++	for (size_t i = 0; i < CORNER_LEVELS - 1; i++) {
+++		wlr_region_transform(&corners->levels[i], &corners->levels[i], transform,
+++			data->trans_width, data->trans_height);
+++	}
+++}
+++
+++static void render_rect_with_corners(struct wlr_render_pass *pass,
+++		const struct wlr_render_rect_options *options, const struct corner_regions *corners) {
+++	if (corners == NULL) {
+++		wlr_render_pass_add_rect(pass, options);
+++		return;
+++	}
+++
+++	pixman_region32_t clip;
+++	pixman_region32_init(&clip);
+++	struct wlr_render_rect_options part = *options;
+++	part.clip = &clip;
+++
+++	pixman_region32_subtract(&clip, options->clip, &corners->hidden);
+++	if (!pixman_region32_empty(&clip)) {
+++		wlr_render_pass_add_rect(pass, &part);
+++	}
+++
+++	part.blend_mode = WLR_RENDER_BLEND_MODE_PREMULTIPLIED;
+++	for (size_t i = 0; i < CORNER_LEVELS - 1; i++) {
+++		pixman_region32_intersect(&clip, options->clip, &corners->levels[i]);
+++		if (pixman_region32_empty(&clip)) {
+++			continue;
+++		}
+++		float coverage = (float)(i + 1) / CORNER_LEVELS;
+++		part.color = (struct wlr_render_color){
+++			.r = options->color.r * coverage,
+++			.g = options->color.g * coverage,
+++			.b = options->color.b * coverage,
+++			.a = options->color.a * coverage,
+++		};
+++		wlr_render_pass_add_rect(pass, &part);
+++	}
+++
+++	pixman_region32_fini(&clip);
+++}
+++
+++static void render_texture_with_corners(struct wlr_render_pass *pass,
+++		const struct wlr_render_texture_options *options, const struct corner_regions *corners) {
+++	if (corners == NULL) {
+++		wlr_render_pass_add_texture(pass, options);
+++		return;
+++	}
+++
+++	pixman_region32_t clip;
+++	pixman_region32_init(&clip);
+++	struct wlr_render_texture_options part = *options;
+++	part.clip = &clip;
+++
+++	pixman_region32_subtract(&clip, options->clip, &corners->hidden);
+++	if (!pixman_region32_empty(&clip)) {
+++		wlr_render_pass_add_texture(pass, &part);
+++	}
+++
+++	part.blend_mode = WLR_RENDER_BLEND_MODE_PREMULTIPLIED;
+++	for (size_t i = 0; i < CORNER_LEVELS - 1; i++) {
+++		pixman_region32_intersect(&clip, options->clip, &corners->levels[i]);
+++		if (pixman_region32_empty(&clip)) {
+++			continue;
+++		}
+++		float alpha = *options->alpha * (i + 1) / CORNER_LEVELS;
+++		part.alpha = &alpha;
+++		wlr_render_pass_add_texture(pass, &part);
+++	}
+++
+++	pixman_region32_fini(&clip);
+++}
+++
++ static void scene_entry_render(struct render_list_entry *entry, const struct render_data *data) {
++ 	struct wlr_scene_node *node = entry->node;
++ 
++@@ -1478,6 +1748,13 @@ static void scene_entry_render(struct render_list_entry *entry, const struct ren
++ 	logical_to_buffer_coords(&opaque, data, false);
++ 	pixman_region32_subtract(&opaque, &render_region, &opaque);
++ 
+++	struct corner_regions corner_regions, *corners = NULL;
+++	struct rounded_corners rounded;
+++	if (scene_node_get_rounded_corners(node, x, y, &rounded)) {
+++		corner_regions_init(&corner_regions, &rounded, data);
+++		corners = &corner_regions;
+++	}
+++
++ 	switch (node->type) {
++ 	case WLR_SCENE_NODE_TREE:
++ 		assert(false);
++@@ -1485,7 +1762,7 @@ static void scene_entry_render(struct render_list_entry *entry, const struct ren
++ 	case WLR_SCENE_NODE_RECT:;
++ 		struct wlr_scene_rect *scene_rect = wlr_scene_rect_from_node(node);
++ 
++-		wlr_render_pass_add_rect(data->render_pass, &(struct wlr_render_rect_options){
+++		render_rect_with_corners(data->render_pass, &(struct wlr_render_rect_options){
++ 			.box = dst_box,
++ 			.color = {
++ 				.r = scene_rect->color[0],
++@@ -1494,14 +1771,14 @@ static void scene_entry_render(struct render_list_entry *entry, const struct ren
++ 				.a = scene_rect->color[3],
++ 			},
++ 			.clip = &render_region,
++-		});
+++		}, corners);
++ 		break;
++ 	case WLR_SCENE_NODE_BUFFER:;
++ 		struct wlr_scene_buffer *scene_buffer = wlr_scene_buffer_from_node(node);
++ 
++ 		if (scene_buffer->is_single_pixel_buffer) {
++ 			// Render the buffer as a rect, this is likely to be more efficient
++-			wlr_render_pass_add_rect(data->render_pass, &(struct wlr_render_rect_options){
+++			render_rect_with_corners(data->render_pass, &(struct wlr_render_rect_options){
++ 				.box = dst_box,
++ 				.color = {
++ 					.r = (float)scene_buffer->single_pixel_buffer_color[0] / (float)UINT32_MAX,
++@@ -1511,7 +1788,7 @@ static void scene_entry_render(struct render_list_entry *entry, const struct ren
++ 						(float)UINT32_MAX * scene_buffer->opacity,
++ 				},
++ 				.clip = &render_region,
++-			});
+++			}, corners);
++ 			break;
++ 		}
++ 
++@@ -1538,7 +1815,7 @@ static void scene_entry_render(struct render_list_entry *entry, const struct ren
++ 			WLR_COLOR_TRANSFER_FUNCTION_SRGB, &srgb_lum);
++ 		float luminance_multiplier = get_luminance_multiplier(&src_lum, &srgb_lum);
++ 
++-		wlr_render_pass_add_texture(data->render_pass, &(struct wlr_render_texture_options) {
+++		render_texture_with_corners(data->render_pass, &(struct wlr_render_texture_options) {
++ 			.texture = texture,
++ 			.src_box = scene_buffer->src_box,
++ 			.dst_box = dst_box,
++@@ -1556,7 +1833,7 @@ static void scene_entry_render(struct render_list_entry *entry, const struct ren
++ 			.luminance_multiplier = &luminance_multiplier,
++ 			.wait_timeline = scene_buffer->wait_timeline,
++ 			.wait_point = scene_buffer->wait_point,
++-		});
+++		}, corners);
++ 
++ 		struct wlr_scene_output_sample_event sample_event = {
++ 			.output = data->output,
++@@ -1577,6 +1854,9 @@ static void scene_entry_render(struct render_list_entry *entry, const struct ren
++ 		break;
++ 	}
++ 
+++	if (corners != NULL) {
+++		corner_regions_finish(corners);
+++	}
++ 	pixman_region32_fini(&opaque);
++ 	pixman_region32_fini(&render_region);
++ }
++@@ -1938,7 +2218,9 @@ static bool construct_render_list_iterator(struct wlr_scene_node *node,
++ 	// black rect, we can ignore rendering everything under the rect, and
++ 	// unless fractional scale is used even the rect itself (to avoid running
++ 	// into issues regarding damage region expansion).
++-	if (node->type == WLR_SCENE_NODE_RECT && data->calculate_visibility &&
+++	struct rounded_corners corners;
+++	bool has_corners = scene_node_get_rounded_corners(node, lx, ly, &corners);
+++	if (node->type == WLR_SCENE_NODE_RECT && data->calculate_visibility && !has_corners &&
++ 			(!data->fractional_scale || data->render_list->size == 0)) {
++ 		struct wlr_scene_rect *rect = wlr_scene_rect_from_node(node);
++ 		float *black = (float[4]){ 0.f, 0.f, 0.f, 1.f };
++@@ -1949,7 +2231,7 @@ static bool construct_render_list_iterator(struct wlr_scene_node *node,
++ 	}
++ 
++ 	// Apply the same special-case to black opaque single-pixel buffers
++-	if (node->type == WLR_SCENE_NODE_BUFFER && data->calculate_visibility &&
+++	if (node->type == WLR_SCENE_NODE_BUFFER && data->calculate_visibility && !has_corners &&
++ 			(!data->fractional_scale || data->render_list->size == 0)) {
++ 		struct wlr_scene_buffer *scene_buffer = wlr_scene_buffer_from_node(node);
++ 
++@@ -2088,6 +2370,11 @@ static enum scene_direct_scanout_result scene_entry_try_direct_scanout(
++ 		return SCANOUT_INELIGIBLE;
++ 	}
++ 
+++	struct rounded_corners corners;
+++	if (scene_node_get_rounded_corners(node, entry->x, entry->y, &corners)) {
+++		return SCANOUT_INELIGIBLE;
+++	}
+++
++ 	// The native size of the buffer after any transform is applied
++ 	int default_width = buffer->buffer->width;
++ 	int default_height = buffer->buffer->height;
+diff --git a/subprojects/wlroots.wrap b/subprojects/wlroots.wrap
+index eb797ad..94efe08 100644
+--- a/subprojects/wlroots.wrap
++++ b/subprojects/wlroots.wrap
+@@ -1,6 +1,9 @@
+ [wrap-git]
+ url = https://gitlab.freedesktop.org/wlroots/wlroots.git
+-revision = 0.20
++# Pinned because of the patch below
++revision = 0.20.2
++depth = 1
++diff_files = wlroots-rounded-bottom-corners.patch
+ 
+ [provide]
+ dependency_names = wlroots-0.20
